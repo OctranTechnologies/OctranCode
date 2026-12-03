@@ -15,6 +15,10 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
+fn is_native_execution_target(target: &ExecutionTarget) -> bool {
+    *target == ExecutionTarget::Native
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderProtocol {
@@ -420,6 +424,65 @@ pub struct QueuedFollowUp {
     pub created_at: String,
 }
 
+/// Where a task's turns execute: Octran's native provider loop, or an external
+/// agent bound through the harness supervisor.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionTarget {
+    #[default]
+    Native,
+    Harness,
+}
+
+/// The wire protocol a harness adapter speaks. Adapters arrive in later slices.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessProtocol {
+    Codex,
+    Acp,
+    ClaudeStreamJson,
+}
+
+/// The durable link between an Octran task and one external agent session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessBinding {
+    pub instance_id: String,
+    pub protocol: HarnessProtocol,
+    #[serde(default)]
+    pub native_id: Option<String>,
+    pub cwd: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub mode: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub last_sequence: u64,
+    pub state: String,
+}
+
+/// Provenance of a conversation imported from an agent's own store.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportOrigin {
+    pub source_store: String,
+    pub native_id: String,
+    pub imported_at: String,
+}
+
+/// A pending approval reported by an external agent. It is a grant request,
+/// not an Octran tool call, and never widens containment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessApproval {
+    pub id: String,
+    pub wire_id: String,
+    pub title: String,
+    pub categories: Vec<String>,
+    pub can_always_allow: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSession {
@@ -432,6 +495,15 @@ pub struct AgentSession {
     /// Parent task whose branch this task was created to extend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    /// The engine that runs this task's turns. Existing tasks load as native.
+    #[serde(default, skip_serializing_if = "is_native_execution_target")]
+    pub execution_target: ExecutionTarget,
+    /// The external agent bound to this task, once a harness turn has started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_binding: Option<HarnessBinding>,
+    /// Provenance of a conversation imported from an agent's own store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_origin: Option<ImportOrigin>,
     /// Last external harness used for this task's worktree, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_harness: Option<String>,
@@ -449,6 +521,9 @@ pub struct AgentSession {
     pub pending_tool_call: Option<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_permission: Option<PermissionRequest>,
+    /// A harness approval has no Octran tool call, so it gets its own slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_harness_approval: Option<HarnessApproval>,
     /// Hashed grants live for the lifetime of this task. They never contain a
     /// command string or credential value.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1741,5 +1816,27 @@ mod tests {
         fixture.as_object_mut().unwrap().remove("taskMode");
         let session: AgentSession = serde_json::from_value(fixture).unwrap();
         assert_eq!(session.task_mode, TaskMode::Agent);
+    }
+
+    #[test]
+    fn sessions_without_harness_fields_load_as_native_and_unbound() {
+        let mut fixture: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/session.json")).unwrap();
+        let object = fixture.as_object_mut().unwrap();
+        for key in [
+            "executionTarget",
+            "harnessBinding",
+            "importOrigin",
+            "pendingHarnessApproval",
+        ] {
+            object.remove(key);
+        }
+
+        let session: AgentSession = serde_json::from_value(fixture).unwrap();
+
+        assert_eq!(session.execution_target, ExecutionTarget::Native);
+        assert_eq!(session.harness_binding, None);
+        assert_eq!(session.import_origin, None);
+        assert_eq!(session.pending_harness_approval, None);
     }
 }

@@ -131,6 +131,7 @@ impl Database {
         Self::migrate_task_plans(&connection)?;
         Self::migrate_containment(&connection)?;
         Self::migrate_scheduled_tasks(&connection)?;
+        Self::migrate_harness(&connection)?;
         let database = Self(Mutex::new(connection));
         database.recover_interrupted()?;
         // Re-serialize legacy JSON rows once so newly added metadata survives the
@@ -420,6 +421,55 @@ impl Database {
              );
              CREATE INDEX IF NOT EXISTS scheduled_task_runs_recent ON scheduled_task_runs(scheduled_for DESC);
              PRAGMA user_version = 19;",
+        )?;
+        Ok(())
+    }
+
+    /// Harness foundation tables. Sessions stay JSON blobs, so this migration
+    /// only adds side tables and the machine-level adapter switch.
+    fn migrate_harness(connection: &Connection) -> AppResult<()> {
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS harness_bindings (
+                 session_id TEXT PRIMARY KEY,
+                 instance_id TEXT NOT NULL,
+                 protocol TEXT NOT NULL,
+                 native_id TEXT,
+                 cwd TEXT NOT NULL,
+                 model TEXT,
+                 mode TEXT NOT NULL,
+                 capabilities_json TEXT NOT NULL DEFAULT '[]',
+                 last_sequence INTEGER NOT NULL DEFAULT 0,
+                 state TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS harness_imports (
+                 id INTEGER PRIMARY KEY,
+                 source_store TEXT NOT NULL,
+                 native_id TEXT NOT NULL,
+                 path_hash TEXT NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 mtime TEXT NOT NULL,
+                 first_record_id TEXT,
+                 last_record_id TEXT,
+                 session_id TEXT,
+                 state TEXT NOT NULL,
+                 imported_at TEXT NOT NULL,
+                 UNIQUE(source_store, native_id)
+             );
+             CREATE TABLE IF NOT EXISTS harness_tool_events (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id TEXT NOT NULL,
+                 turn_id TEXT NOT NULL,
+                 native_id TEXT,
+                 kind TEXT NOT NULL,
+                 path TEXT,
+                 status TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 detail_json TEXT NOT NULL DEFAULT '{}'
+             );
+             CREATE INDEX IF NOT EXISTS harness_tool_events_turn ON harness_tool_events(session_id, turn_id);
+             INSERT OR IGNORE INTO app_preferences(key, value) VALUES ('harness_adapters_enabled', 'false');
+             PRAGMA user_version = 20;",
         )?;
         Ok(())
     }
@@ -1049,6 +1099,30 @@ impl Database {
         self.connection()?.execute(
             "INSERT INTO app_preferences(key, value) VALUES ('reduced_safety_allowed', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [if allowed { "true" } else { "false" }],
+        )?;
+        Ok(())
+    }
+
+    /// Machine-level feature flag for harness adapters. Missing rows read as
+    /// disabled so a fresh or partially migrated database keeps the default.
+    #[allow(dead_code)]
+    pub fn harness_adapters_enabled(&self) -> AppResult<bool> {
+        let value: Option<String> = self
+            .connection()?
+            .query_row(
+                "SELECT value FROM app_preferences WHERE key = 'harness_adapters_enabled'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.map(|value| value == "true").unwrap_or(false))
+    }
+
+    #[allow(dead_code)]
+    pub fn set_harness_adapters_enabled(&self, enabled: bool) -> AppResult<()> {
+        self.connection()?.execute(
+            "INSERT INTO app_preferences(key, value) VALUES ('harness_adapters_enabled', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [if enabled { "true" } else { "false" }],
         )?;
         Ok(())
     }
@@ -1873,6 +1947,23 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn table_exists(connection: &Connection, name: &str) -> bool {
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        count == 1
+    }
+
+    fn user_version(connection: &Connection) -> u32 {
+        connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap()
+    }
 
     #[test]
     fn project_memories_list_pinned_first_then_newest() {
@@ -2743,12 +2834,10 @@ mod tests {
             .reduced_safety_allowed()
             .unwrap());
         let connection = Connection::open(&path).unwrap();
-        let version: u32 = connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
         assert_eq!(
-            version, 19,
-            "the scheduled task migration bumps user_version"
+            user_version(&connection),
+            20,
+            "the harness migration bumps user_version"
         );
         let value: String = connection
             .query_row(
@@ -2774,6 +2863,129 @@ mod tests {
         assert!(!db.reduced_safety_allowed().unwrap());
         db.set_reduced_safety_allowed(true).unwrap();
         assert!(db.reduced_safety_allowed().unwrap());
+    }
+
+    #[test]
+    fn harness_migration_creates_tables_and_disables_adapters_by_default() {
+        let root = tempfile::tempdir_in(std::env::current_dir().unwrap().join("target")).unwrap();
+        let path = root.path().join("harness.sqlite");
+        let db = Database::open(&path).unwrap();
+
+        assert!(!db.harness_adapters_enabled().unwrap());
+        {
+            let connection = db.connection().unwrap();
+            assert_eq!(
+                user_version(&connection),
+                20,
+                "the harness migration bumps user_version"
+            );
+            for table in ["harness_bindings", "harness_imports", "harness_tool_events"] {
+                assert!(table_exists(&connection, table), "{table} is missing");
+            }
+            let value: String = connection
+                .query_row(
+                    "SELECT value FROM app_preferences WHERE key = 'harness_adapters_enabled'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(value, "false");
+        }
+
+        db.set_harness_adapters_enabled(true).unwrap();
+        assert!(db.harness_adapters_enabled().unwrap());
+        db.set_harness_adapters_enabled(false).unwrap();
+        assert!(!db.harness_adapters_enabled().unwrap());
+    }
+
+    #[test]
+    fn version_nineteen_database_keeps_a_session_and_gains_harness_tables() {
+        let root = tempfile::tempdir_in(std::env::current_dir().unwrap().join("target")).unwrap();
+        let path = root.path().join("harness-v19.sqlite");
+        let mut session: AgentSession =
+            serde_json::from_str(include_str!("../../../tests/fixtures/session.json")).unwrap();
+        session.status = SessionStatus::Completed;
+        let project = Project {
+            id: session.project_id.clone(),
+            workspace_id: "local".into(),
+            name: "legacy harness".into(),
+            path: root.path().display().to_string(),
+            repository_root: None,
+            active_branch: None,
+            last_opened_at: now(),
+            project_instructions: String::new(),
+            preferred_model: None,
+            permissions: PermissionPolicy::default(),
+            is_recent: true,
+            reduced_safety_opt_in: false,
+            guidance_precedence: crate::domain::GuidancePrecedence::default(),
+            created_at: now(),
+        };
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_opened_at TEXT NOT NULL DEFAULT '', is_recent INTEGER NOT NULL DEFAULT 1, data TEXT NOT NULL);
+                     CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), updated_at TEXT NOT NULL, data TEXT NOT NULL);
+                     PRAGMA user_version = 19;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO projects (id, path, created_at, last_opened_at, is_recent, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        project.id,
+                        project.path,
+                        project.created_at,
+                        project.last_opened_at,
+                        project.is_recent,
+                        serde_json::to_string(&project).unwrap()
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO sessions (id, project_id, updated_at, data) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        session.id,
+                        session.project_id,
+                        session.updated_at,
+                        serde_json::to_string(&session).unwrap()
+                    ],
+                )
+                .unwrap();
+        }
+
+        let db = Database::open(&path).unwrap();
+        let stored = db.session(&session.id).unwrap();
+        assert_eq!(stored.title, session.title);
+        assert_eq!(stored.status, SessionStatus::Completed);
+        assert_eq!(stored.execution_target, ExecutionTarget::Native);
+        assert_eq!(stored.harness_binding, None);
+        assert_eq!(stored.import_origin, None);
+        assert_eq!(stored.pending_harness_approval, None);
+
+        let connection = db.connection().unwrap();
+        assert_eq!(
+            user_version(&connection),
+            20,
+            "the harness migration bumps user_version"
+        );
+        for table in ["harness_bindings", "harness_imports", "harness_tool_events"] {
+            assert!(table_exists(&connection, table), "{table} is missing");
+        }
+        let sessions: i64 = connection
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sessions, 1, "the existing session row is kept");
+        let value: String = connection
+            .query_row(
+                "SELECT value FROM app_preferences WHERE key = 'harness_adapters_enabled'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(value, "false");
     }
 
     #[test]

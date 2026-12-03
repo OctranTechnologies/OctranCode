@@ -13,6 +13,7 @@ mod extensions;
 mod git;
 mod guidance;
 mod guidance_scope;
+mod harness;
 mod harnesses;
 mod mcp;
 mod mcp_import;
