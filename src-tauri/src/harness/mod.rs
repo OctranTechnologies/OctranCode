@@ -9,6 +9,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub mod transport;
+
 /// Normalised events emitted by an external agent adapter. Adapters cap each
 /// string field when they construct the event; serde performs no truncation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
