@@ -1,6 +1,6 @@
 # Local agent integration plan
 
-**Status:** Decisions accepted 2026-12-03 (all recommendations). The slice 0 protocol spikes are done (`docs/harness-spike-protocols.md`), and the slice 1 foundation and frame codec are committed. The stdio transport is in progress, and no harness adapter is built yet. Decision 1 is open: the Claude ACP adapter is not installed, so it could not be checked, while Claude's native stream-json mode completes a handshake with `--verbose`.
+**Status:** Decisions accepted 2026-12-03 (all recommendations). Done and committed: the slice 0 protocol spikes (`docs/harness-spike-protocols.md`), the slice 1 foundation, the frame codec, the stdio transport, and the Codex app-server adapter (`src-tauri/src/harness/codex.rs`). The adapter is tested only against scripted channels. Not done: supervisor integration, the approval bridge, the Claude adapter, imports, and any live model turn. Decision 1 is open: the Claude ACP adapter is not installed, so it could not be checked, while Claude's native stream-json mode completes a handshake with `--verbose`.
 
 Merges A2 and B2, verified at `improvement`/`f8a2f6a`. Code-settled disagreements are in the body; the remaining one is section 10, decision 1.
 
