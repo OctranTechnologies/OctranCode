@@ -46,6 +46,7 @@ pub struct ContainedCommand {
     stdin: Stdio,
     stdout: Stdio,
     stderr: Stdio,
+    limits: ProcessLimits,
 }
 
 impl ContainedCommand {
@@ -59,7 +60,15 @@ impl ContainedCommand {
             stdin: Stdio::inherit(),
             stdout: Stdio::inherit(),
             stderr: Stdio::inherit(),
+            limits: ProcessLimits::default(),
         }
+    }
+
+    /// The job limits for this spawn. Callers take them from the spawn's
+    /// profile kind, so a harness turn gets the harness envelope.
+    pub fn limits(mut self, limits: ProcessLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     pub fn arg(mut self, argument: impl Into<OsString>) -> Self {
@@ -129,12 +138,6 @@ pub struct ContainedJob {
 }
 
 impl ContainedJob {
-    /// Create the default job: 64 processes and 2 GiB of job memory (D6).
-    pub fn create(name: &str) -> io::Result<Self> {
-        let limits = ProcessLimits::default();
-        Self::create_with_limits(name, limits.max_processes, limits.memory_bytes)
-    }
-
     fn create_with_limits(name: &str, max_processes: u32, memory_bytes: u64) -> io::Result<Self> {
         if max_processes == 0 {
             return Err(io::Error::new(
@@ -383,7 +386,11 @@ impl Drop for ContainedChild {
 /// Create a job and start `command` in it through the launcher.
 pub fn spawn(command: ContainedCommand) -> io::Result<ContainedChild> {
     let job_name = format!("Local\\jevcode-containment-{}", uuid::Uuid::new_v4());
-    let job = ContainedJob::create(&job_name)?;
+    let job = ContainedJob::create_with_limits(
+        &job_name,
+        command.limits.max_processes,
+        command.limits.memory_bytes,
+    )?;
     let child = launcher_command(&job_name, command)?.spawn()?;
     Ok(ContainedChild {
         job,
@@ -726,7 +733,13 @@ Start-Sleep -Seconds 30
             ],
         );
 
-        let job = ContainedJob::create(&job_name()).expect("create the default job");
+        let defaults = ProcessLimits::default();
+        let job = ContainedJob::create_with_limits(
+            &job_name(),
+            defaults.max_processes,
+            defaults.memory_bytes,
+        )
+        .expect("create the default job");
         let helper = spawn_powershell(&helper_script);
         let helper_pid = helper.id();
         assign_to_job(&job, helper_pid);

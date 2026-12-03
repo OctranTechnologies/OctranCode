@@ -225,6 +225,10 @@ pub enum ProfileKind {
     Edit,
     EditWithNetwork,
     ReducedSafety,
+    /// An agent harness turn: an external coding agent plus its builds and
+    /// tests (decision 3 of the local agent plan). It is deliberately absent
+    /// from [`ProfileKind::ALL`] until the containment UI schema lists it.
+    Harness,
 }
 
 impl ProfileKind {
@@ -245,6 +249,7 @@ impl ProfileKind {
             Self::Edit => "edit",
             Self::EditWithNetwork => "edit_with_network",
             Self::ReducedSafety => "reduced_safety",
+            Self::Harness => "harness",
         }
     }
 }
@@ -287,6 +292,17 @@ impl ProfileKind {
                 Capability::Network,
             ],
             Self::ReducedSafety => vec![Capability::ProcessLimit],
+            // Same capability set as an edit with network: a harness turn needs
+            // network for its agent and its builds, and writes only the workspace.
+            Self::Harness => vec![
+                Capability::WorkspaceRead,
+                Capability::WorkspaceWrite,
+                Capability::TempWrite,
+                Capability::GitMetadata,
+                Capability::ProcessSpawn,
+                Capability::ProcessLimit,
+                Capability::Network,
+            ],
         }
     }
 }
@@ -391,9 +407,10 @@ pub fn prepare_command(
     #[cfg(windows)]
     {
         match enforcement {
-            EnforcementState::ReducedSafety { .. } => {
-                Ok(PreparedCommand::contained(program.into()))
-            }
+            EnforcementState::ReducedSafety { .. } => Ok(PreparedCommand::contained(
+                program.into(),
+                ProcessLimits::for_kind(policy.kind),
+            )),
             EnforcementState::Enforced | EnforcementState::Blocked { .. } => {
                 Err(blocked_error(BlockReason::ContainmentUnavailable))
             }
@@ -438,9 +455,11 @@ pub struct PreparedCommand {
 
 impl PreparedCommand {
     #[cfg(windows)]
-    fn contained(program: OsString) -> Self {
+    fn contained(program: OsString, limits: ProcessLimits) -> Self {
         Self {
-            inner: PreparedCommandInner::Contained(windows::ContainedCommand::new(program)),
+            inner: PreparedCommandInner::Contained(
+                windows::ContainedCommand::new(program).limits(limits),
+            ),
             stdin: Stdio::null(),
             stdout: Stdio::piped(),
             stderr: Stdio::piped(),
@@ -782,6 +801,31 @@ pub struct ProcessLimits {
     pub wall_clock: Duration,
     pub cpu_time: Duration,
     pub max_file_descriptors: u32,
+}
+
+impl ProcessLimits {
+    /// The envelope for a spawn of `kind`. Native tool commands keep the D6
+    /// defaults. A harness turn runs an agent together with its builds and
+    /// tests, so it gets the larger harness envelope.
+    pub fn for_kind(kind: ProfileKind) -> Self {
+        match kind {
+            ProfileKind::Harness => Self::harness(),
+            _ => Self::default(),
+        }
+    }
+
+    /// The harness envelope: 256 processes and 8 GiB of job memory. The
+    /// wall-clock limit is the 30-minute harness turn timer, not the 300-second
+    /// native-tool limit. CPU time is recorded but not enforced on Windows.
+    pub fn harness() -> Self {
+        Self {
+            max_processes: 256,
+            memory_bytes: 8 * 1024 * 1024 * 1024,
+            wall_clock: Duration::from_secs(30 * 60),
+            cpu_time: Duration::from_secs(30 * 60),
+            max_file_descriptors: 1024,
+        }
+    }
 }
 
 impl Default for ProcessLimits {
@@ -1737,6 +1781,64 @@ mod tests {
             "containment_probe_failed"
         );
         assert_eq!(BlockReason::CapabilityDenied.code(), "capability_denied");
+    }
+
+    #[test]
+    fn harness_profile_has_the_edit_with_network_capabilities() {
+        assert_eq!(
+            ProfileKind::Harness.capabilities(),
+            ProfileKind::EditWithNetwork.capabilities()
+        );
+        assert_eq!(ProfileKind::Harness.name(), "harness");
+    }
+
+    #[test]
+    fn harness_stays_out_of_the_status_list_until_the_ui_lists_it() {
+        assert!(!ProfileKind::ALL.contains(&ProfileKind::Harness));
+    }
+
+    #[test]
+    fn harness_gets_the_larger_envelope_and_native_kinds_keep_d6() {
+        let harness = ProcessLimits::for_kind(ProfileKind::Harness);
+        assert_eq!(harness, ProcessLimits::harness());
+        assert_eq!(harness.max_processes, 256);
+        assert_eq!(harness.memory_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(harness.wall_clock, Duration::from_secs(30 * 60));
+        for kind in ProfileKind::ALL {
+            assert_eq!(
+                ProcessLimits::for_kind(kind),
+                ProcessLimits::default(),
+                "{kind:?} keeps the D6 envelope"
+            );
+        }
+    }
+
+    #[test]
+    fn harness_resolves_like_other_reduced_kinds_and_never_widens() {
+        let opted_in = SpawnPolicy::new(ProfileKind::Harness, true, true);
+        match resolve_spawn(Platform::Windows, opted_in) {
+            EnforcementState::ReducedSafety { unsupported } => {
+                assert!(!unsupported.contains(&Capability::ProcessLimit));
+                assert!(unsupported.contains(&Capability::Network));
+                assert!(unsupported.contains(&Capability::WorkspaceWrite));
+            }
+            other => panic!("expected reduced safety, got {other:?}"),
+        }
+        assert_eq!(
+            resolve_spawn(Platform::Linux, opted_in),
+            EnforcementState::Blocked {
+                reason: BlockReason::ContainmentUnavailable
+            }
+        );
+        assert_eq!(
+            resolve_spawn(
+                Platform::Windows,
+                SpawnPolicy::new(ProfileKind::Harness, false, true)
+            ),
+            EnforcementState::Blocked {
+                reason: BlockReason::ContainmentUnavailable
+            }
+        );
     }
 
     #[test]
