@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { ArrowRight, CalendarClock, Clock3, LoaderCircle, Pause, Pin, Play, Plus, Trash2, X } from 'lucide-react';
 import type { AgentSession, Project, Provider } from '../../types/domain';
 import type { PermissionPolicy, ScheduledTask, ScheduledTaskFrequency, ScheduledTaskRun, WorkspaceMode } from '../../types/domain';
@@ -78,7 +78,7 @@ export function TaskInbox({ sessions, projects, providers, permissionPolicy, onS
   const availableProviders = providers.filter(provider => provider.connected && provider.protocol !== 'preview');
   const selectedProject = projects.find(project => project.id === scheduleProjectId);
   const selectedProvider = availableProviders.find(provider => provider.id === scheduleProviderId);
-  const availableModels = selectedProvider?.models.filter(model => model.status !== 'unavailable') ?? [];
+  const availableModels = useMemo(() => selectedProvider?.models.filter(model => model.status !== 'unavailable') ?? [], [selectedProvider]);
   const selectedModelId = availableModels.some(model => model.id === scheduleModelId) ? scheduleModelId : availableModels[0]?.id ?? '';
 
   useEffect(() => {
