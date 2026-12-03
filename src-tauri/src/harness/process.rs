@@ -11,6 +11,7 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
+    future::Future,
     io::{Read, Write},
     path::Path,
     process::{ChildStdin, Stdio},
@@ -123,23 +124,29 @@ impl AgentProcess {
 
     /// Encode and write one frame, then flush so the agent sees it immediately.
     /// A frame that cannot be encoded is refused before any byte is written.
+    ///
+    /// The returned future owns everything it needs, so it is `Send` and can be
+    /// awaited from any task even though `AgentProcess` itself is not `Sync`.
     /// The write runs on a blocking thread, so a stalled agent cannot hold a
     /// runtime worker.
-    pub async fn send(&self, frame: &Value) -> AppResult<()> {
-        let bytes = encode_frame(frame).map_err(frame_encode_error)?;
+    pub fn send(&self, frame: &Value) -> impl Future<Output = AppResult<()>> + Send + 'static {
+        let encoded = encode_frame(frame).map_err(frame_encode_error);
         let stdin = Arc::clone(&self.stdin);
-        tokio::task::spawn_blocking(move || {
-            let mut guard = stdin.lock().map_err(|_| disconnected())?;
-            let Some(stdin) = guard.as_mut() else {
-                return Err(disconnected());
-            };
-            stdin
-                .write_all(&bytes)
-                .and_then(|_| stdin.flush())
-                .map_err(|_| disconnected())
-        })
-        .await
-        .map_err(|_| disconnected())?
+        async move {
+            let bytes = encoded?;
+            tokio::task::spawn_blocking(move || {
+                let mut guard = stdin.lock().map_err(|_| disconnected())?;
+                let Some(stdin) = guard.as_mut() else {
+                    return Err(disconnected());
+                };
+                stdin
+                    .write_all(&bytes)
+                    .and_then(|_| stdin.flush())
+                    .map_err(|_| disconnected())
+            })
+            .await
+            .map_err(|_| disconnected())?
+        }
     }
 
     /// The next decoded frame, in order. Returns `None` after stdout closes and

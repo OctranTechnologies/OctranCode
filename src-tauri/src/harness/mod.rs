@@ -9,6 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub mod codex;
 pub mod process;
 pub mod transport;
 
