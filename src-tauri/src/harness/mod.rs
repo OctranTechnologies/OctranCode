@@ -9,6 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub mod process;
 pub mod transport;
 
 /// Normalised events emitted by an external agent adapter. Adapters cap each

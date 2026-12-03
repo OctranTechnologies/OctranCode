@@ -248,7 +248,9 @@ fn filtered_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
         .collect()
 }
 
-fn environment_key_is_allowed(key: &std::ffi::OsStr) -> bool {
+/// Whether a parent environment variable may reach a child process. Shared with
+/// the harness transport, so agents and tools get the same allowlist.
+pub(crate) fn environment_key_is_allowed(key: &std::ffi::OsStr) -> bool {
     const ALLOWED: &[&str] = &[
         "PATH",
         "HOME",
